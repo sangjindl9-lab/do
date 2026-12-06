@@ -100,3 +100,19 @@ Windows 설치 마법사를 사람이 직접 실행해 보는 것과 실제 PC�
 | 실제 장비 검증 대기 | 실기기 ADB 제어 전체(`AdbProvider`: 설치·실행·UI 덤프·회전·성능·Logcat 파싱), 20대 동시 검사, 과열·저장공간 실측, scrcpy 미러링, Appium 드라이버, Linux systemd 서비스 실제 설치 |
 | 실제 PG 인증정보 대기 | 토스 결제창 호출, 승인·취소 API 실제 왕복, 실제 웹훅 수신 |
 | 외부 연동 대기 | SMTP 실제 발송, Google OAuth 로그인, AI(OpenAI·Claude·Gemini·로컬) 분석 호출 |
+
+## 6. 실기기 연동 보완 검증 (2026-12-06, 에이전트 v1.0.2)
+
+실기기 감사(`구글자동테스터-실기기-연동-감사.md`)에서 지적한 P0/P1 항목을 코드에 반영하고, 가짜 adb(`tests/fakeadb/adb`)로 실제 `AdbProvider`·`run_job`·`run_scenario` 코드를 그대로 실행해 확인했습니다.
+
+| 항목 | 반영 내용 | 검증 |
+| --- | --- | --- |
+| P0-1 화면 꺼짐·잠금 | 작업 시작 시 `svc power stayon usb true` → `KEYCODE_WAKEUP` → `wm dismiss-keyguard`, 고정되지 않으면 스와이프·메뉴 키로 한 번 더 해제. 종료(finally) 시 `svc power stayon false` | 실행 명령 로그 확인, 실패 경로에서도 원복, 결과 `summary.screen`에 상태 기록 |
+| P0-2/P0-3 스토어 반영 지연 | 스토어를 `-p com.android.vending`으로 열고(market:// 실패 시 웹 주소로 대체), 반영 전이면 20초·40초 간격으로 3회 재확인. 그래도 안 되면 `STORE_NOT_READY` 표식으로 실패를 알려 서버가 **10분 간격·최대 6회** 재시도하고 첫 회에 관리자 알림 | 첫 시도에서 앱이 안 보여도 설치 성공 / 끝내 안 보이면 재시도 가능한 JobError / 서버 작업이 10분 뒤로 재대기 + `store_install_delay` 알림 + 반영 후 성공 |
+| P1 다중 기기 스캔 | 연결 상태는 매번, 상세 정보는 60초 주기로 8개 병렬 수집, 설치 버전 5분 캐시, 스캔 중이면 대기하지 않음 | 16대 지연 스텁에서 순차 대비 절반 이하 시간, 주기 내 재조회 없음, 하트비트 2회에 상세 수집 1회 |
+| P1 한글 입력 | ASCII는 `input text`, 한글·특수문자는 클립보드(`cmd clipboard set text` + 붙여넣기) 후 화면에서 실제 입력 확인. 불가하면 실패 기록 + 누락 문자 표시 | 클립보드 경로 통과·화면 확인, 미지원 기기에서 실패(조용한 통과 없음), ASCII 기존 동작 유지 |
+| P1 권한 파싱 | `requested/install/runtime/declared permissions` 섹션을 따라가며 `android.permission.*`과 앱 정의 커스텀 권한을 모두 집계 | 커스텀 권한·런타임 권한(granted=false) 구분 확인 |
+
+- 통합 테스트: **64건 통과**(기존 51 + 신규 13), `tests/test_device_hardening.py`
+- 기존 모의 ADB 하네스(`work/adb_harness.py`): APK 설치 경로 11단계 통과, Play 스토어 설치 경로 4단계 통과, 미연결 기기 오류 처리 확인
+- 아직 실행하지 못한 것: **실물 스마트폰**에서의 ADB 출력 대조(기종별 `dumpsys` 형식), 16대 동시 실행, 실제 옵트인→스토어 반영 지연 실측

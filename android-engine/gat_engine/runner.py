@@ -79,6 +79,23 @@ def _sel_text(sel: dict) -> str:
     return ", ".join(f"{k}={v}" for k, v in (sel or {}).items()) or "-"
 
 
+def _text_visible(provider: DeviceProvider, serial: str, text: str, timeout: float) -> bool:
+    """입력한 텍스트가 화면(UI 덤프)에 실제로 보이는지 확인한다. 클립보드 입력은 붙여넣기 확인이 필요하다."""
+    want = text.strip()
+    if not want:
+        return True
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if want in provider.dump_ui(serial):
+                return True
+        except ProviderError:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def run_scenario(provider: DeviceProvider, serial: str, package: str, steps: list[dict], variables: dict | None = None,
                  shot=None, sleep=time.sleep) -> list[dict]:
     """시나리오 실행. 단계별 기대 결과와 실제 결과를 비교해 반환한다. 실패 이후 단계는 not_run."""
@@ -119,8 +136,26 @@ def run_scenario(provider: DeviceProvider, serial: str, package: str, steps: lis
                     for k, v in variables.items():
                         text = text.replace("{{" + k + "}}", str(v))
                     provider.tap(serial, node["x"], node["y"])
-                    provider.input_text(serial, text)
-                actual = "입력 완료" if ok else f"입력 대상 없음: {_sel_text(sel)}"
+                    res = provider.input_text(serial, text)
+                    info = res if isinstance(res, dict) else {}
+                    dropped = info.get("dropped") or ""
+                    method = info.get("method") or "input_text"
+                    if dropped:
+                        ok = False
+                        actual = (f"입력하지 못한 문자: {dropped!r} — 한글·특수문자는 ADB input text/클립보드로 보낼 수 없습니다. "
+                                  f"ASCII 값으로 바꾸거나 기기에 ADBKeyboard 설치가 필요합니다.")
+                    elif info.get("ok") is False:
+                        ok = False
+                        actual = info.get("message") or "텍스트 입력 실패"
+                    elif method == "clipboard":
+                        seen = _text_visible(provider, serial, text, min(5.0, timeout))
+                        ok = seen
+                        actual = ("입력 완료(클립보드 붙여넣기)" if seen
+                                  else "클립보드로 붙여넣기를 시도했지만 화면에서 입력된 텍스트를 확인하지 못했습니다")
+                    else:
+                        actual = "입력 완료"
+                else:
+                    actual = f"입력 대상 없음: {_sel_text(sel)}"
             elif action == "scroll":
                 provider.swipe(serial, step.get("direction") or "down")
                 actual = "스크롤 수행"
@@ -215,8 +250,14 @@ def run_job(provider: DeviceProvider, serial: str, payload: dict, apk_path: str 
     state = provider.list_serials().get(serial)
     if state != "device":
         raise JobError(f"기기가 연결되어 있지 않습니다. (상태: {state or '미검출'})")
+    awake = None
     try:
+        # 스캔용 버전 캐시가 남아 있으면 방금 지운/설치된 앱 상태를 놓칠 수 있어 작업 시작 시 새로 읽는다.
+        if hasattr(provider, "invalidate_cache"):
+            provider.invalidate_cache(serial=serial)
         info = provider.describe(serial, [package]).to_dict()
+        # 02:00 무인 실행에서 화면이 꺼져 있거나 잠겨 있으면 스크린샷이 검게 나오고 input이 앱에 닿지 않는다.
+        awake = provider.keep_awake(serial)
         provider.logcat_clear(serial)
         # 1) 설치
         installed_ok = True
@@ -230,15 +271,18 @@ def run_job(provider: DeviceProvider, serial: str, payload: dict, apk_path: str 
             else:
                 current = provider.installed_version(serial, package)
                 if current:
-                    updated, msg = provider.play_update(serial, package)
+                    updated, msg = provider.play_update(serial, package, sleep=sleep)
                     steps.add("install", "passed", "스토어 최신 버전 확인", msg, started=t0, name="Play 스토어 업데이트 확인")
                 else:
-                    joined, join_msg = provider.play_optin(serial, package)
-                    ok, msg = provider.play_install(serial, package)
+                    joined, join_msg = provider.play_optin(serial, package, sleep=sleep)
+                    ok, msg = provider.play_install(serial, package, sleep=sleep)
+                    if not ok and msg.startswith(getattr(provider, "STORE_NOT_READY", "STORE_NOT_READY")):
+                        # 옵트인 직후 스토어 반영 지연: 실패로 마감하지 않고 서버가 더 늦게 다시 시도하게 한다.
+                        raise JobError(f"{msg} · 테스터 참여: {join_msg}", retryable=True)
                     steps.add("install", "passed" if ok else "failed", "Play 스토어에서 설치 성공", msg if ok else f"{msg} · {join_msg}", started=t0, name="Play 스토어 설치")
                     if ok:
                         metrics.append({"metric": "install_ms", "value": int((time.monotonic() - t0) * 1000), "unit": "ms"})
-                installed_ok = provider.installed_version(serial, package) is not None
+                installed_ok = provider.installed_version(serial, package, fresh=True) is not None
         version = provider.installed_version(serial, package)
         if not installed_ok or version is None:
             if version is None and installed_ok:
@@ -246,11 +290,11 @@ def run_job(provider: DeviceProvider, serial: str, payload: dict, apk_path: str 
             for key in checks:
                 if key not in ("install",) and not any(s["key"] == key for s in steps.items):
                     steps.add(key, "not_run", "", "앱이 설치되지 않아 수행하지 않음")
-            return _finish(steps, metrics, [], info, started_at, t_start, {"installed_version": version})
+            return _finish(steps, metrics, [], info, started_at, t_start, {"installed_version": version, "screen": awake})
         progress(15)
         expected_version = payload.get("version_name")
         version_note = {"installed_version": version, "expected_version": expected_version if apk_path else None,
-                        "version_match": (version == expected_version) if apk_path else None}
+                        "version_match": (version == expected_version) if apk_path else None, "screen": awake}
         # 2) 실행 + 초기 로딩
         provider.stop(serial, package)
         t0 = time.monotonic()
@@ -383,6 +427,13 @@ def run_job(provider: DeviceProvider, serial: str, payload: dict, apk_path: str 
         return _finish(steps, metrics, issues, info, started_at, t_start, version_note)
     except ProviderError as exc:
         raise JobError(f"기기 제어 오류: {exc}") from exc
+    finally:
+        # 작업이 끝나면(실패·취소 포함) 화면 유지 설정을 원래대로 돌린다.
+        if awake is not None:
+            try:
+                provider.allow_sleep(serial)
+            except ProviderError:
+                pass
 
 
 def _finish(steps: _Steps, metrics, issues, info, started_at, t_start, summary) -> dict:

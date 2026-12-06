@@ -88,6 +88,10 @@ class Agent:
         self.sleep, self.settle = sleep, settle
         self.adb_failures = 0
         self.pending_cmds = 0
+        self.scan_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scan")
+        self.scan_lock = threading.Lock()
+        self.scan_at = 0.0
+        self.dev_cache: dict[str, tuple[dict, float]] = {}
 
     # ---------- 상태 기록 ----------
     def _error(self, message: str) -> None:
@@ -101,33 +105,64 @@ class Agent:
         del self.history[:-300]
 
     # ---------- 기기 검색 ----------
-    def scan_devices(self) -> list[dict]:
-        try:
-            serials = self.provider.list_serials()
-            self.adb_failures = 0
-        except ProviderError as exc:
-            self.adb_failures += 1
-            self._error(f"기기 검색 실패: {exc}")
-            if self.adb_failures >= 3 and hasattr(self.provider, "restart_server"):
-                try:
-                    self.provider.restart_server()  # ADB 서버 오류 자동 복구
-                    self.adb_failures = 0
-                    log.info("ADB 서버를 재시작했습니다.")
-                except ProviderError as exc2:
-                    self._error(f"ADB 서버 재시작 실패: {exc2}")
+    def scan_devices(self, force: bool = False) -> list[dict]:
+        """기기 목록·정보 수집. 16대를 15초마다 전부 다시 읽으면 adb가 막혀 스크린샷·설치가 타임아웃되므로
+        - 연결 상태(adb devices, 빠름)는 매번 새로 읽고,
+        - 기기별 상세 정보(describe, dumpsys 여러 번)만 scan_sec(기본 60초) 동안 재사용하며,
+        - 상세 정보 수집은 병렬로 돌리고, 앞선 스캔이 아직 돌고 있으면 기다리지 않고 마지막 목록을 돌려준다."""
+        now = time.monotonic()
+        interval = max(0, int(getattr(self.cfg, "scan_sec", 60) or 0))
+        if not self.scan_lock.acquire(blocking=False):
             return self.devices
-        out = []
-        for serial, state in serials.items():
-            if state != "device":
-                out.append({"serial": serial, "state": state})
-                continue
+        try:
             try:
-                out.append(self.provider.describe(serial, sorted(self.packages)).to_dict())
+                serials = self.provider.list_serials()
+                self.adb_failures = 0
             except ProviderError as exc:
-                out.append({"serial": serial, "state": "offline"})
-                self._error(f"{serial} 정보 수집 실패: {exc}")
-        self.devices = out
-        return out
+                self.adb_failures += 1
+                self._error(f"기기 검색 실패: {exc}")
+                if self.adb_failures >= 3 and hasattr(self.provider, "restart_server"):
+                    try:
+                        self.provider.restart_server()  # ADB 서버 오류 자동 복구
+                        self.adb_failures = 0
+                        log.info("ADB 서버를 재시작했습니다.")
+                    except ProviderError as exc2:
+                        self._error(f"ADB 서버 재시작 실패: {exc2}")
+                return self.devices
+            packages = sorted(self.packages)
+            fresh: dict[str, dict] = {}
+            todo: list[str] = []
+            for serial, state in serials.items():
+                if state != "device":
+                    fresh[serial] = {"serial": serial, "state": state}
+                    continue
+                hit = self.dev_cache.get(serial) if not force and interval else None
+                if hit and now - hit[1] < interval:
+                    fresh[serial] = hit[0]
+                else:
+                    todo.append(serial)
+
+            def describe_one(serial: str) -> tuple[str, dict]:
+                try:
+                    return serial, self.provider.describe(serial, packages).to_dict()
+                except ProviderError as exc:
+                    self._error(f"{serial} 정보 수집 실패: {exc}")
+                    return serial, {"serial": serial, "state": "offline"}
+
+            if todo:
+                done = [describe_one(s) for s in todo] if len(todo) == 1 else list(self.scan_pool.map(describe_one, todo))
+                for serial, info in done:
+                    fresh[serial] = info
+                    self.dev_cache[serial] = (info, now)
+            for serial in list(self.dev_cache):
+                if serial not in serials:
+                    self.dev_cache.pop(serial, None)
+            out = [fresh[s] for s in serials if s in fresh]
+            self.devices = out
+            self.scan_at = time.monotonic()
+            return out
+        finally:
+            self.scan_lock.release()
 
     # ---------- 서버 동기화 ----------
     def heartbeat(self) -> dict | None:
@@ -192,7 +227,10 @@ class Agent:
         for job in jobs:
             with self.lock:
                 self.running[job["id"]] = {"serial": job["serial"], "progress": 0, "package": job["payload"]["package"], "cancel": False}
-            self.packages.add(job["payload"]["package"])
+            if job["payload"]["package"] not in self.packages:
+                self.packages.add(job["payload"]["package"])
+                # 새 앱이 추가되면 다음 스캔에서 설치 여부를 보여야 한다(작업 시작을 막지 않도록 다음 주기에 반영)
+                self.dev_cache.clear()
             self.pool.submit(self._run_job, job)
         return len(jobs)
 
@@ -372,6 +410,7 @@ class Agent:
             self.wake_event.wait(backoff)
             self.wake_event.clear()
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.scan_pool.shutdown(wait=False, cancel_futures=True)
 
     def stop(self) -> None:
         self.stop_event.set()

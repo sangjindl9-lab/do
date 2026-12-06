@@ -28,6 +28,7 @@ class Config:
     mock_faults: dict = field(default_factory=dict)
     max_parallel: int = 20
     heartbeat_sec: int = 15
+    scan_sec: int = 60          # 기기 정보(스캔) 갱신 주기. 하트비트마다 전체 기기를 다시 조회하지 않는다
     appium_url: str = ""       # 선택: Appium 서버 주소
     auto_update: bool = True
     home: str = ""

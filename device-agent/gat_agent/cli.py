@@ -79,8 +79,18 @@ def main(argv: list[str] | None = None) -> int:
                               "enrolled": bool(cfg.token), "token_expires_at": cfg.token_expires_at, "provider": cfg.provider,
                               "spooled": len(os.listdir(cfg.spool_dir))}, ensure_ascii=False, indent=2))
         elif args.cmd == "devices":
+            from gat_engine.provider import ProviderError
             provider = make_provider(cfg)
-            for serial, state in provider.list_serials().items():
+            try:
+                serials = provider.list_serials()
+            except ProviderError as exc:
+                print(f"기기를 검색하지 못했습니다: {exc}", file=sys.stderr)
+                print("Android platform-tools(adb)를 설치하고 PATH에 넣거나 'gat-agent set --adb-path <adb 경로>'로 지정해 주세요.",
+                      file=sys.stderr)
+                return 1
+            if not serials:
+                print("연결된 기기가 없습니다. USB 디버깅을 켜고 케이블을 확인해 주세요.", file=sys.stderr)
+            for serial, state in serials.items():
                 info = provider.describe(serial, []) if state == "device" else None
                 print(serial, state, f"{info.manufacturer} {info.model} Android {info.android_version}" if info else "")
         elif args.cmd == "rotate":

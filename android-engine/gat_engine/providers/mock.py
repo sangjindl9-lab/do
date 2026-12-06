@@ -28,7 +28,7 @@ ANR_LOG = "01-01 00:00:05.000  1000  1000 E ActivityManager: ANR in {pkg} (MOCK)
 
 
 class MockProvider(DeviceProvider):
-    """faults: {serial: 'crash' | 'anr' | 'install_fail' | 'offline' | 'adb_error' | 'overheat' | 'low_storage'}"""
+    """faults: {serial: 'crash' | 'anr' | 'install_fail' | 'store_delay' | 'offline' | 'adb_error' | 'overheat' | 'low_storage'}"""
     name = "mock"
 
     def __init__(self, count: int = 20, prefix: str = "MOCK", faults: dict | None = None):
@@ -72,11 +72,11 @@ class MockProvider(DeviceProvider):
 
     store_version: dict[str, str] = {}   # 모의 스토어의 최신 버전(테스트에서 바꿔 업데이트 상황을 만든다)
 
-    def play_optin(self, serial, package):
+    def play_optin(self, serial, package, sleep=None):
         self._dev(serial)
         return True, "테스트 참여 확인 (MOCK)"
 
-    def play_update(self, serial, package):
+    def play_update(self, serial, package, timeout: int = 240, sleep=None):
         dev = self._dev(serial)
         latest, cur = self.store_version.get(package), dev["installed"].get(package)
         if latest and cur and latest != cur:
@@ -84,10 +84,13 @@ class MockProvider(DeviceProvider):
             return True, f"{cur} → {latest} 업데이트 (MOCK)"
         return False, f"새 버전 없음 (설치 버전 {cur})"
 
-    def play_install(self, serial, package):
+    def play_install(self, serial, package, timeout: int = 240, attempts: int = 3, sleep=None):
         dev = self._dev(serial)
         if self.faults.get(serial) == "install_fail":
             return False, "Play 스토어에서 앱을 찾을 수 없음 (MOCK)"
+        if self.faults.get(serial) == "store_delay":
+            # 실제 에이전트와 같은 표식을 보내 서버의 '스토어 반영 대기' 재시도 정책을 검증한다.
+            return False, "STORE_NOT_READY: 스토어에 앱이 아직 보이지 않음 (MOCK)"
         dev["installed"][package] = self.store_version.get(package) or self._pending_version or "play"
         return True, "Play 스토어에서 설치됨 (MOCK)"
 
@@ -96,7 +99,7 @@ class MockProvider(DeviceProvider):
         dev["running"].discard(package)
         return dev["installed"].pop(package, None) is not None, "Success (MOCK)"
 
-    def installed_version(self, serial, package):
+    def installed_version(self, serial, package, fresh: bool = False):
         return self._dev(serial)["installed"].get(package)
 
     def launch(self, serial, package):
@@ -140,6 +143,7 @@ class MockProvider(DeviceProvider):
 
     def input_text(self, serial, text):
         self._dev(serial)
+        return {"ok": True, "sent": str(text), "dropped": "", "method": "mock", "message": ""}
 
     def swipe(self, serial, direction):
         self._dev(serial)

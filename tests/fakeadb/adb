@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""테스트용 가짜 adb. 실제 AdbProvider/run_job/run_scenario 코드를 그대로 돌리기 위한 안드로이드 기기 흉내.
+
+상태: FAKE_ADB_STATE 디렉터리에 JSON으로 보관한다.
+환경변수:
+  FAKE_ADB_STATE            상태 디렉터리(기본 /tmp/fakeadb_state)
+  FAKE_ADB_SERIAL           기기 시리얼(기본 R58M12345AB)
+  FAKE_ADB_LOG              실행한 명령을 한 줄씩 기록할 파일
+  FAKE_ADB_STORE_DELAY      스토어를 이 횟수만큼 열 때까지 "앱을 찾을 수 없음"(반영 지연 흉내)
+  FAKE_ADB_NO_CLIPBOARD=1   `cmd clipboard` 미지원 기기 흉내
+"""
+import json
+import os
+import sys
+
+S = os.environ.get("FAKE_ADB_STATE", "/tmp/fakeadb_state")
+LOG = os.environ.get("FAKE_ADB_LOG", "")
+os.makedirs(S, exist_ok=True)
+SER = os.environ.get("FAKE_ADB_SERIAL", "R58M12345AB")
+LAUNCH = "com.example.testapp/.MainActivity"
+PROPS = {
+    "ro.product.manufacturer": "samsung",
+    "ro.product.model": "SM-G981N",
+    "ro.build.version.release": "13",
+    "ro.build.version.sdk": "33",
+    "ro.soc.model": "exynos990",
+    "ro.board.platform": "exynos990",
+    "ro.product.cpu.abi": "arm64-v8a",
+}
+APP_PKG = "com.example.testapp"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+
+def P(*a):
+    return os.path.join(S, *a)
+
+
+def load(name, default):
+    try:
+        with open(P(name), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def save(name, obj):
+    with open(P(name), "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False)
+
+
+def out(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    sys.exit(0)
+
+
+def err(text, code=1):
+    sys.stderr.write(text)
+    sys.stderr.flush()
+    sys.exit(code)
+
+
+def ui_tree():
+    """현재 화면의 UIAutomator 덤프."""
+    screen = load("screen", {"name": "app"})
+    fg = load("fg", {"pkg": ""}).get("pkg", "")
+    typed = load("typed", {}).get(APP_PKG, "")
+    nodes = []
+    if screen["name"] == "store":
+        nodes = [
+            ('text="설치" resource-id="" class="android.widget.Button" package="com.android.vending" '
+             'content-desc="" bounds="[540,1800][900,1900]"'),
+            ('text="Google Auto Tester 예시" resource-id="" class="android.widget.TextView" package="com.android.vending" '
+             'content-desc="" bounds="[60,300][1020,400]"'),
+        ]
+    elif screen["name"] == "store_missing":
+        nodes = [('text="앱을 찾을 수 없습니다" resource-id="" class="android.widget.TextView" '
+                  'package="com.android.vending" content-desc="" bounds="[60,600][1020,700]"')]
+    elif screen["name"] == "optin":
+        if screen.get("joined"):
+            nodes = [('text="테스터입니다" resource-id="" class="android.widget.TextView" package="com.android.chrome" '
+                      'content-desc="" bounds="[60,600][1020,700]"')]
+        else:
+            nodes = [('text="테스터 되기" resource-id="" class="android.widget.Button" package="com.android.chrome" '
+                      'content-desc="" bounds="[60,900][1020,1000]"')]
+    elif screen["name"] == "perm":
+        nodes = [('text="앱에서 사진 및 동영상에 액세스하도록 허용하시겠습니까?" resource-id="" class="android.widget.TextView" '
+                  'package="com.google.android.permissioncontroller" content-desc="" bounds="[60,700][1020,800]"'),
+                 ('text="허용" resource-id="com.android.permissioncontroller:id/permission_allow_button" '
+                  'class="android.widget.Button" package="com.google.android.permissioncontroller" '
+                  'content-desc="" bounds="[540,1500][900,1600]"')]
+    elif fg == APP_PKG or screen["name"] == "app":
+        nodes = [('text="환영합니다" resource-id="com.example.testapp:id/title" class="android.widget.TextView" '
+                  'package="com.example.testapp" content-desc="" bounds="[100,400][980,500]"'),
+                 ('text="%s" resource-id="com.example.testapp:id/input" class="android.widget.EditText" '
+                  'package="com.example.testapp" content-desc="" bounds="[100,600][980,700]"' % typed),
+                 ('text="확인" resource-id="com.example.testapp:id/btn_ok" class="android.widget.Button" '
+                  'package="com.example.testapp" content-desc="" bounds="[300,900][780,1000]"')]
+        if screen.get("tapped_ok"):
+            nodes.append('text="다음 화면" resource-id="com.example.testapp:id/next" class="android.widget.TextView" '
+                         'package="com.example.testapp" content-desc="" bounds="[100,1200][900,1300]"')
+    body = "".join('    <node index="%d" %s />\n' % (i, n) for i, n in enumerate(nodes))
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+            '<hierarchy rotation="0">\n' + body + "</hierarchy>\n")
+
+
+def main(argv):
+    if LOG:
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(" ".join(argv) + "\n")
+    if argv[:1] == ["devices"]:
+        out("List of devices attached\n%s\tdevice\nR58M99999CD\tunauthorized\n" % SER)
+    if argv[:1] == ["kill-server"]:
+        out("")
+    if argv[:1] == ["start-server"]:
+        out("* daemon not running; starting now at tcp:5037\n")
+    if argv[:1] == ["connect"]:
+        out("connected to %s\n" % argv[1])
+    if argv[:1] == ["disconnect"]:
+        out("disconnected %s\n" % argv[1])
+    if argv[:1] != ["-s"]:
+        err("fake adb: unsupported %r" % (argv,))
+    serial, rest = argv[1], argv[2:]
+    if serial != SER:
+        err("adb: device '%s' not found" % serial)
+
+    if rest[:1] == ["install"]:
+        apk = rest[-1]
+        base = os.path.basename(apk)
+        pkg = base.split("-")[0] if "-" in base else APP_PKG
+        ver = base.split("-")[1].replace(".apk", "") if "-" in base else "1.0.0"
+        installed = load("installed", {})
+        installed[pkg] = ver
+        save("installed", installed)
+        out("Performing Streamed Install\nSuccess\n")
+    if rest[:1] == ["uninstall"]:
+        installed = load("installed", {})
+        pkg = rest[1]
+        if pkg in installed:
+            del installed[pkg]
+            save("installed", installed)
+            out("Success\n")
+        err("Failure [DELETE_FAILED_INTERNAL_ERROR]")
+    if rest[:1] == ["push"]:
+        out("1 file pushed, 0 skipped\n")
+    if rest[:1] in (["exec-out"], ["shell"]) and "screencap" in rest:
+        sys.stdout.buffer.write(PNG)
+        sys.stdout.buffer.flush()
+        sys.exit(0)
+    if rest[:1] == ["exec-out"] and "uiautomator" in rest:
+        out(ui_tree())
+    if rest[:1] == ["logcat"]:
+        if "-c" in rest:
+            save("logcat_lines", [])
+            out("")
+        lines = load("logcat_lines", [
+            "12-06 02:01:11.003  1234  1234 I ActivityManager: Start proc 4321:%s/u0a123 for activity" % APP_PKG,
+        ])
+        out("\n".join(lines) + "\n")
+    if rest[:1] != ["shell"]:
+        err("fake adb: unsupported %r" % (rest,))
+    cmd = rest[1:]
+    installed = load("installed", {})
+    running = load("running", {})
+    fg = load("fg", {"pkg": ""}).get("pkg", "")
+    screen = load("screen", {"name": "app"})
+    power = load("power", {"awake": False, "keyguard": "locked", "stayon": False})
+    typed = load("typed", {})
+
+    if cmd[:1] == ["getprop"]:
+        out(PROPS.get(cmd[1], "") + "\n")
+    if cmd[:1] == ["cat"] and cmd[1] == "/proc/meminfo":
+        out("MemTotal:        7634528 kB\nMemFree:         1200000 kB\n")
+    if cmd[:1] == ["wm"] and cmd[1] == "size":
+        out("Physical size: 1080x2400\n")
+    if cmd[:1] == ["wm"] and cmd[1] == "dismiss-keyguard":
+        power["keyguard"], power["awake"] = "dismissed", True
+        save("power", power)
+        out("")
+    if cmd[:1] == ["df"]:
+        out("Filesystem     1K-blocks     Used Available Use% Mounted on\n"
+            "/dev/block/dm-5 116331520 40000000  74000000  36% /data\n")
+    if cmd[:1] == ["svc"] and cmd[1:2] == ["power"]:
+        power["stayon"] = cmd[-1] == "true"
+        save("power", power)
+        out("")
+    if cmd[:1] == ["cmd"] and cmd[1:3] == ["clipboard", "set"]:
+        if os.environ.get("FAKE_ADB_NO_CLIPBOARD") == "1":
+            err("Unknown command: clipboard\n")
+        save("clipboard", {"text": " ".join(cmd[4:])})
+        out("")
+    if cmd[:1] == ["dumpsys"]:
+        what = cmd[1]
+        if what == "power":
+            out("POWER MANAGER (dumpsys power)\n  mWakefulness=%s\n  Display Power: state=%s\n"
+                % ("Awake" if power["awake"] else "Asleep", "ON" if power["awake"] else "OFF"))
+        if what == "window":
+            if power["keyguard"] == "locked":
+                out("WINDOW MANAGER POLICY STATE\n  mShowingLockscreen=true\n")
+            else:
+                out("WINDOW MANAGER POLICY STATE\n  mShowingLockscreen=false\n  mCurrentFocus=Window{2 u0 %s/MainActivity}\n"
+                    % (fg or APP_PKG))
+        if what == "battery":
+            out("Current Battery Service state:\n  level: 87\n  temperature: 312\n")
+        if what == "connectivity":
+            out("NetworkAgentInfo{network{100} ni{WIFI CONNECTED}  state: CONNECTED}\n type: WIFI\n")
+        if what == "package":
+            pkg = cmd[2]
+            ver = installed.get(pkg)
+            txt = "Packages:\n"
+            if ver:
+                txt += ("  Package [%s] (abc):\n    versionName=%s\n"
+                        "    requested permissions:\n"
+                        "      android.permission.INTERNET\n      android.permission.CAMERA\n"
+                        "      com.example.testapp.permission.WRITE_DATA\n"
+                        "    install permissions:\n"
+                        "      android.permission.INTERNET: granted=true\n"
+                        "      android.permission.CAMERA: granted=true\n"
+                        "    User 0: ceDataInode=1024 installed=true hidden=false suspended=false\n"
+                        "    runtime permissions:\n"
+                        "      android.permission.POST_NOTIFICATIONS: granted=false, flags=[ USER_SENSITIVE_WHEN_GRANTED]\n"
+                        "    declared permissions:\n"
+                        "      com.example.testapp.permission.WRITE_DATA: prot=signature, INSTALLED\n") % (pkg, ver)
+            else:
+                txt += "  (no packages)\n"
+            out(txt)
+        if what == "meminfo":
+            out("** MEMINFO in pid 4321 [%s] **\n                   Pss  Private  Private\n"
+                "  TOTAL PSS:   182340  KB\n" % (cmd[2] if len(cmd) > 2 else APP_PKG))
+        if what == "cpuinfo":
+            out("Load: 1.2 / 1.1 / 0.9\n 1.2%% 4321/%s: 1.1%% user + 0.1%% kernel\n" % APP_PKG)
+        if what == "diskstats":
+            out('App Sizes: [1048576]\nApp Data Sizes: [524288]\nCache Sizes: [131072]\n'
+                'Package Names: ["%s"]\n' % APP_PKG)
+        if what == "activity":
+            out("  mResumedActivity: ActivityRecord{1 u0 %s/MainActivity t12}\n" % (fg or APP_PKG))
+    if cmd[:3] == ["cmd", "package", "resolve-activity"]:
+        pkg = cmd[-1]
+        if pkg in installed or pkg == APP_PKG:
+            out("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n%s\n" % LAUNCH)
+        err("No activity found")
+    if cmd[:2] == ["am", "start"]:
+        if "-d" in cmd:
+            uri = cmd[cmd.index("-d") + 1]
+            if "apps/testing" in uri:
+                save("screen", {"name": "optin", "joined": False})
+                save("fg", {"pkg": "com.android.chrome"})
+                out("Starting: Intent { act=android.intent.action.VIEW dat=%s }  \n" % uri)
+            else:
+                opens = load("store_opens", 0) + 1
+                save("store_opens", opens)
+                delay = int(os.environ.get("FAKE_ADB_STORE_DELAY", "0") or 0)
+                save("screen", {"name": "store_missing" if opens <= delay else "store"})
+                save("fg", {"pkg": "com.android.vending"})
+                out("Starting: Intent { act=android.intent.action.VIEW dat=%s (has extras) }  \n" % uri)
+        else:
+            comp = cmd[cmd.index("-n") + 1]
+            pkg = comp.split("/")[0]
+            if pkg not in installed:
+                err("Error type 3\nError: Activity class {%s} does not exist." % comp)
+            running[pkg] = 4321
+            save("running", running)
+            save("fg", {"pkg": pkg})
+            save("screen", {"name": "app", "tapped_ok": False})
+            out("Starting: Intent { cmp=%s }\nStatus: ok\nLaunchState: COLD\nTotalTime: 850\nWaitTime: 870\n" % comp)
+    if cmd[:2] == ["am", "force-stop"]:
+        running.pop(cmd[2], None)
+        save("running", running)
+        save("fg", {"pkg": "com.android.launcher3"})
+        out("")
+    if cmd[:1] == ["pidof"]:
+        pid = running.get(cmd[1])
+        out(("%d\n" % pid) if pid else "")
+    if cmd[:1] == ["input"]:
+        if cmd[1] == "tap":
+            x, y = int(cmd[2]), int(cmd[3])
+            if screen["name"] == "store" and 540 <= x <= 900 and 1800 <= y <= 1900:
+                installed[APP_PKG] = "1.4.0"
+                save("installed", installed)
+                save("fg", {"pkg": "com.android.launcher3"})
+            elif screen["name"] == "optin" and 60 <= x <= 1020 and 900 <= y <= 1000:
+                save("screen", {"name": "optin", "joined": True})
+            elif screen["name"] == "app" and 300 <= x <= 780 and 900 <= y <= 1000:
+                save("screen", {"name": "app", "tapped_ok": True})
+            out("")
+        if cmd[1] == "text":
+            typed[APP_PKG] = " ".join(cmd[2:]).replace("%s", " ")
+            save("typed", typed)
+            out("")
+        if cmd[1] == "keyevent":
+            if cmd[2] == "KEYCODE_HOME":
+                save("fg", {"pkg": "com.android.launcher3"})
+            elif cmd[2] == "KEYCODE_WAKEUP":
+                power["awake"] = True
+                save("power", power)
+            elif cmd[2] == "KEYCODE_PASTE":
+                clip = load("clipboard", {"text": ""})["text"]
+                typed[APP_PKG] = (typed.get(APP_PKG, "") + clip)
+                save("typed", typed)
+            out("")
+        if cmd[1] == "swipe":
+            out("")
+    if cmd[:1] == ["settings"]:
+        out("")
+    err("fake adb: unsupported shell %r" % (cmd,))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

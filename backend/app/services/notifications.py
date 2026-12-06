@@ -35,6 +35,8 @@ TEMPLATES = {
                     "Crash detected", "{kind} detected in {app}: {title}"),
     "device_disconnected": ("장비 연결이 끊어졌습니다", "{target} 연결이 끊어졌습니다.",
                             "Device disconnected", "{target} has been disconnected."),
+    "store_install_delay": ("Play 스토어 설치가 지연되고 있습니다", "{app} 설치가 Play 스토어 반영 대기로 지연되고 있습니다({wait}분 후 재시도). 사유: {reason}",
+                            "Play Store install delayed", "Installing {app} is waiting for the Play Store to update (retry in {wait} min). Reason: {reason}"),
     "test_delayed": ("검사가 지연되고 있습니다", "주문번호 {order_no}: {reason}",
                      "Testing delayed", "Order {order_no}: {reason}"),
     "test_ending": ("검사 종료 예정 안내", "{app} 검사가 {end}에 종료될 예정입니다.",

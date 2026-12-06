@@ -42,15 +42,15 @@ class DeviceProvider(ABC):
     @abstractmethod
     def install(self, serial: str, apk_path: str) -> tuple[bool, str]: ...
 
-    def play_install(self, serial: str, package: str) -> tuple[bool, str]:
+    def play_install(self, serial: str, package: str, timeout: int = 240, attempts: int = 3, sleep=None) -> tuple[bool, str]:
         """Play 스토어에서 설치(비공개 트랙 포함). 지원하지 않는 Provider는 기본값을 쓴다."""
         return False, "이 장비 연결 방식은 Play 스토어 설치를 지원하지 않습니다"
 
-    def play_optin(self, serial: str, package: str) -> tuple[bool, str]:
+    def play_optin(self, serial: str, package: str, sleep=None) -> tuple[bool, str]:
         """비공개 테스트 참여 페이지를 열어 참여 처리. 지원하지 않으면 건너뛴다."""
         return False, "지원하지 않음"
 
-    def play_update(self, serial: str, package: str) -> tuple[bool, str]:
+    def play_update(self, serial: str, package: str, timeout: int = 240, sleep=None) -> tuple[bool, str]:
         """Play 스토어에 새 버전이 있으면 업데이트. (업데이트 여부, 설명)"""
         return False, "지원하지 않음"
 
@@ -58,7 +58,7 @@ class DeviceProvider(ABC):
     def uninstall(self, serial: str, package: str) -> tuple[bool, str]: ...
 
     @abstractmethod
-    def installed_version(self, serial: str, package: str) -> str | None: ...
+    def installed_version(self, serial: str, package: str, fresh: bool = False) -> str | None: ...
 
     @abstractmethod
     def launch(self, serial: str, package: str) -> dict:
@@ -83,7 +83,9 @@ class DeviceProvider(ABC):
     def tap(self, serial: str, x: int, y: int) -> None: ...
 
     @abstractmethod
-    def input_text(self, serial: str, text: str) -> None: ...
+    def input_text(self, serial: str, text: str) -> dict:
+        """텍스트 입력. {'ok': bool, 'sent': str, 'dropped': str, 'method': str}
+        보낼 수 없는 문자(한글 등)는 dropped에 담는다(조용히 버리지 않는다)."""
 
     @abstractmethod
     def swipe(self, serial: str, direction: str) -> None: ...
@@ -122,3 +124,12 @@ class DeviceProvider(ABC):
 
     @abstractmethod
     def push_file(self, serial: str, local_path: str, name: str) -> str: ...
+
+    # ----- 화면 꺼짐·잠금 방지(지원하지 않는 연결 방식은 기본값) -----
+    def keep_awake(self, serial: str) -> dict:
+        """작업 시작 전 화면 꺼짐·잠금화면을 해제한다. {'stayon': bool, 'awake': bool, 'keyguard': str}"""
+        return {"stayon": False, "awake": False, "keyguard": "unknown"}
+
+    def allow_sleep(self, serial: str) -> None:
+        """작업이 끝난 뒤 화면 유지 설정을 원래대로 돌린다."""
+        return None

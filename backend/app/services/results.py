@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from ..db import utcnow
 from ..models import (CrashLog, Customer, Device, PerformanceMetric, Product, TestJob, TestPlan, TestResult)
 from . import analysis
-from .notifications import notify
+from .notifications import notify, notify_staff
 
 VALID_STEP = {"passed", "failed", "not_run", "skipped"}
 
@@ -26,11 +26,40 @@ def backoff(attempts: int) -> timedelta:
     return timedelta(seconds=min(3600, 60 * 2 ** max(0, attempts - 1)))
 
 
+# 에이전트가 Play 스토어 반영 지연(테스터 옵트인 직후 앱이 아직 보이지 않음)을 이 표식으로 알린다.
+# 일반 실패는 60초·120초…로 재시도하지만, 스토어 반영은 수십 분이 걸릴 수 있어 10분 간격·여유 있는 횟수로 다시 시도한다.
+STORE_DELAY_MARKER = "STORE_NOT_READY"
+STORE_DELAY_WAIT = timedelta(minutes=10)
+STORE_DELAY_MAX_ATTEMPTS = 6
+
+
+def is_store_delay(reason: str) -> bool:
+    return STORE_DELAY_MARKER in (reason or "")
+
+
+def retry_delay(reason: str, attempts: int) -> timedelta:
+    """실패 사유에 따른 재시도 대기 시간."""
+    return STORE_DELAY_WAIT if is_store_delay(reason) else backoff(attempts)
+
+
+def retry_limit(reason: str, max_attempts: int) -> int:
+    """스토어 반영 지연은 기본 최대 횟수보다 더 기다려 준다(설정값이 더 크면 설정을 따른다)."""
+    return max(int(max_attempts or 0), STORE_DELAY_MAX_ATTEMPTS) if is_store_delay(reason) else int(max_attempts or 0)
+
+
 def retry_or_fail(db: Session, job: TestJob, reason: str, final_status: str = "failed") -> None:
     """실패 작업 재시도(지수 백오프). 최대 횟수 초과 시 오류 결과를 남긴다(성공으로 기록하지 않음)."""
     job.lease_token, job.lease_expires_at, job.error = None, None, reason[:2000]
-    if job.attempts < job.max_attempts:
-        job.status, job.next_attempt_at, job.progress = "queued", utcnow() + backoff(job.attempts), 0
+    if job.attempts < retry_limit(reason, job.max_attempts):
+        delay = retry_delay(reason, job.attempts)
+        job.status, job.next_attempt_at, job.progress = "queued", utcnow() + delay, 0
+        if is_store_delay(reason) and job.attempts <= 1:
+            # 스토어 반영 대기는 나중에 스스로 풀리는 경우가 많지만, 계속 막히면 사람이 봐야 하므로 첫 회에만 알린다.
+            plan = db.get(TestPlan, job.plan_id)
+            app_name = plan.app.name if plan and plan.app else ""
+            notify_staff(db, "store_install_delay",
+                         {"app": app_name, "reason": reason[:200], "wait": int(delay.total_seconds() // 60)},
+                         f"/admin/plans/{job.plan_id}")
         return
     job.status, job.finished_at = final_status, utcnow()
     plan = db.get(TestPlan, job.plan_id)

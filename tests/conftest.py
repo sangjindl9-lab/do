@@ -136,6 +136,7 @@ class Farm:
         self.info = res.json()
         self.cfg = load(tempfile.mkdtemp(prefix="gat-agent-"))
         self.cfg.max_parallel = 50
+        self.cfg.scan_sec = 0          # 테스트는 매 주기 기기 정보를 새로 읽어야 기대 상태가 바로 반영된다
         enroll(self.cfg, "http://testserver", self.info["enroll_code"], ServerClient("http://testserver", client=client))
         self.provider = MockProvider(count, prefix=f"M{uuid.uuid4().hex[:5].upper()}", faults=faults)
         self.api = ServerClient("http://testserver", self.cfg.token, client=client)
