@@ -175,3 +175,22 @@ def test_toss_provider_request_shape():
         raise AssertionError("should fail")
     except PaymentError as exc:
         assert exc.code == "NOT_FOUND_PAYMENT"
+
+
+def test_admin_approves_order_without_payment_for_real_device_trial(client, admin, customer, db):
+    """관리자 시험 승인: 0원·비모의 주문으로 확정되고 기기 수를 줄일 수 있다(실기기 1대 시험용)."""
+    from app.models import Order, Payment, TestPlan
+    from sqlalchemy import select
+    app = client.post("/api/apps", headers=customer.h, json={"package_name": f"com.trial.a{__import__('uuid').uuid4().hex[:8]}", "name": "시험앱", "ownership_confirmed": True}).json()
+    order = customer.order(app, app["versions"][0])
+    assert client.post(f"/api/admin/orders/{order['id']}/approve-test", headers=customer.h, json={"device_count": 1}).status_code == 403
+    assert client.post(f"/api/admin/orders/{order['id']}/approve-test", headers=admin, json={"device_count": 99}).status_code == 400
+    r = client.post(f"/api/admin/orders/{order['id']}/approve-test", headers=admin, json={"device_count": 1})
+    assert r.status_code == 200 and r.json()["device_count"] == 1
+    db.expire_all()
+    o, plan = db.get(Order, order["id"]), db.scalar(select(TestPlan).where(TestPlan.order_id == order["id"]))
+    pay = db.scalar(select(Payment).where(Payment.order_id == order["id"]))
+    assert o.is_mock is False and plan.is_mock is False and plan.device_count == 1
+    assert (pay.amount, pay.mode, pay.status) == (0, "manual", "paid")
+    assert client.post(f"/api/admin/orders/{order['id']}/approve-test", headers=admin, json={"device_count": 1}).status_code == 400
+    client.post(f"/api/admin/plans/{plan.id}/cancel", headers=admin)

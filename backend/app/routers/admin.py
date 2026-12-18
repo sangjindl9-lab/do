@@ -354,6 +354,34 @@ def cancel_order(oid: int, request: Request, db: Session = Depends(get_db), user
     return {"ok": True}
 
 
+@router.post("/orders/{oid}/approve-test")
+def approve_test_order(oid: int, body: dict, request: Request, db: Session = Depends(get_db), user: User = Depends(require_perm("orders"))):
+    """결제 없이 시험 승인: 운영자가 실기기 동작을 확인할 때 쓴다. 0원 결제(관리자 승인)로 기록되어 매출에 잡히지 않는다."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from ..db import utcnow
+    o = db.scalar(select(Order).where(Order.id == oid).with_for_update(of=Order))
+    if not o or o.status != "pending_payment":
+        raise HTTPException(400, "결제 대기 중인 주문만 시험 승인할 수 있습니다.")
+    snap = dict(o.product_snapshot or {})
+    try:
+        count = int(body.get("device_count") or snap.get("device_count") or 1)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "기기 수를 숫자로 입력해 주세요.")
+    if not 1 <= count <= int(snap.get("device_count") or 1):
+        raise HTTPException(400, f"기기 수는 1~{snap.get('device_count')}대 사이여야 합니다.")
+    snap["device_count"] = count
+    o.product_snapshot = snap
+    flag_modified(o, "product_snapshot")
+    payment = Payment(order_id=o.id, provider="manual", mode="manual", payment_key=f"manual-{o.order_no}", method="관리자 시험 승인",
+                      amount=0, status="paid", approved_at=utcnow())
+    db.add(payment)
+    db.flush()
+    plan = order_svc.on_payment_confirmed(db, o, payment)
+    audit(db, user.id, "order.approve_test", "order", oid, {"device_count": count}, ip=client_ip(request))
+    db.commit()
+    return {"ok": True, "plan_id": plan.id, "device_count": count}
+
+
 # ---------------- 결제 관리 ----------------
 @router.get("/payments")
 def payments(status: str = "", mode: str = "", db: Session = Depends(get_db), _: User = Depends(require_perm("payments"))):
